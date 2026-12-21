@@ -1,7 +1,9 @@
 // Shata domino online server — zero dependencies (Node >= 18).
 // Accounts (unique username + unique Gmail, numeric ID), Discord-style
-// rooms (public / private with code), realtime text chat and push-to-talk
-// voice (mu-law frames relayed as binary WebSocket frames).
+// rooms (public / private with code), realtime text chat, push-to-talk
+// voice (mu-law frames relayed as binary WebSocket frames), and domino
+// matches played inside rooms: the room owner hosts the game state and
+// the server relays game lines between the seated players.
 // Data persists in data.json next to this file (override with DATA_FILE).
 const http = require('http');
 const crypto = require('crypto');
@@ -60,10 +62,19 @@ function createUser(name, email, passHash, salt, googleSub) {
 
 // ---------- rooms (members are ephemeral) ----------
 const roomMembers = new Map(); // roomId -> Set<client>
+const roomGames = new Map();   // roomId -> {type,seats,hostId,fillAi,players:[{id,name,slot,seat,left}]}
+function gameView(roomId) {
+  const g = roomGames.get(roomId);
+  if (!g) return { state: 'waiting' };
+  return { state: 'playing', type: g.type, seats: g.seats, hostId: g.hostId,
+           fillAi: g.fillAi,
+           players: g.players.map(p => ({ id: p.id, name: p.name, slot: p.slot, seat: p.seat, left: !!p.left })) };
+}
 function roomView(r, forUser) {
   const members = roomMembers.get(r.id);
   const v = { id: r.id, name: r.name, priv: !!r.priv, owner: r.ownerName,
-              count: members ? members.size : 0 };
+              ownerId: r.ownerId, count: members ? members.size : 0,
+              game: gameView(r.id) };
   if (forUser && r.ownerId === forUser.id && r.priv) v.code = r.code;
   return v;
 }
@@ -149,11 +160,29 @@ class Client {
   broadcastRooms() { for (const c of clients) if (c.user) c.sendRooms(); }
   leaveRoom(silent) {
     if (this.roomId == null) return;
-    const set = roomMembers.get(this.roomId);
+    const roomId = this.roomId;
+    const set = roomMembers.get(roomId);
+    // leaving mid-match: host leaving ends the match for everyone; a
+    // seated player leaving is reported so the host can put Ai in the seat
+    const g = roomGames.get(roomId);
+    if (g && this.user) {
+      const me = g.players.find(p => p.id === this.user.id && !p.left);
+      if (me) {
+        me.left = true;
+        if (g.hostId === this.user.id) {
+          roomGames.delete(roomId);
+          if (set) for (const c of set) if (c !== this)
+            c.send({ t: 'game_end', reason: 'host_left', name: this.user.name });
+        } else if (set) for (const c of set) if (c !== this)
+          c.send({ t: 'game_left', id: this.user.id, name: this.user.name, seat: me.seat });
+      }
+    }
     if (set) {
       set.delete(this);
+      const r = db.rooms.find(x => x.id === roomId);
       for (const c of set) {
-        c.send({ t: 'members', members: memberList(this.roomId) });
+        c.send({ t: 'members', members: memberList(roomId),
+                 room: r ? roomView(r, c.user) : null });
         c.send({ t: 'sys', text: this.user.name + ' خرج' });
       }
     }
@@ -171,7 +200,7 @@ class Client {
     this.send({ t: 'joined', room: roomView(r, this.user),
                 members: memberList(r.id), history: r.history || [] });
     for (const c of set) if (c !== this) {
-      c.send({ t: 'members', members: memberList(r.id) });
+      c.send({ t: 'members', members: memberList(r.id), room: roomView(r, c.user) });
       c.send({ t: 'sys', text: this.user.name + ' دخل' });
     }
     this.broadcastRooms();
@@ -197,12 +226,19 @@ class Client {
         return this.authOk(r.user);
       }
       case 'login': {
-        const u = findByEmail(m.email);
-        if (!u || !u.passHash) return this.err('الجيميل أو كلمة السر غلط');
+        const who = String(m.login || m.email || m.name || '').trim();
+        const u = who.includes('@') ? findByEmail(who) : findByName(who);
+        if (!u || !u.passHash) return this.err('بيانات الدخول غلط');
         const h = hashPass(String(m.pass || ''), u.salt);
         if (!crypto.timingSafeEqual(Buffer.from(h), Buffer.from(u.passHash)))
-          return this.err('الجيميل أو كلمة السر غلط');
+          return this.err('بيانات الدخول غلط');
         return this.authOk(u);
+      }
+      case 'logout': {
+        if (this.user && m.token)
+          this.user.tokens = (this.user.tokens || []).filter(t => t !== m.token);
+        save(); this.leaveRoom(true); this.user = null;
+        return this.send({ t: 'logged_out' });
       }
       case 'auth': {
         const u = findByToken(m.token);
@@ -261,6 +297,79 @@ class Client {
         for (const c of roomMembers.get(this.roomId) || [])
           c.send({ t: 'chat', ...msg });
         return;
+      }
+      case 'game_start': {
+        if (!this.user || this.roomId == null) return this.err('ادخل روم الأول');
+        const r = db.rooms.find(x => x.id === this.roomId);
+        if (!r || r.ownerId !== this.user.id) return this.err('صاحب الروم بس يبدأ');
+        if (roomGames.has(r.id)) return this.err('في ماتش شغال');
+        const seats = m.seats === 4 ? 4 : 2;
+        const type = m.type === 1 ? 1 : 0;
+        const fillAi = m.fillAi !== false;
+        const members = [...(roomMembers.get(r.id) || [])];
+        if (members.length > seats) return this.err('العدد أكبر من الكراسي');
+        if (!fillAi && members.length < seats) return this.err('محتاج لاعبين');
+        // owner sits at seat 0 (host), the rest in join order
+        members.sort((x, y) => (y.user.id === r.ownerId) - (x.user.id === r.ownerId)
+                               || x.slot - y.slot);
+        const g = { type, seats, hostId: this.user.id, fillAi,
+          players: members.map((c, i) => ({ id: c.user.id, name: c.user.name,
+                                            slot: c.slot, seat: i, left: false })) };
+        roomGames.set(r.id, g);
+        const out = { t: 'game_start', roomId: r.id, ...gameView(r.id) };
+        for (const c of roomMembers.get(r.id) || []) c.send(out);
+        return this.broadcastRooms();
+      }
+      case 'game': {
+        // relay one game line (STATE / MOVE / DRAW / PASS / CHAT) between
+        // the seated players; the host owns the state, like Wi-Fi play
+        if (!this.user || this.roomId == null) return;
+        const g = roomGames.get(this.roomId);
+        if (!g) return;
+        const me = g.players.find(p => p.id === this.user.id && !p.left);
+        if (!me) return;
+        const line = String(m.line || '');
+        if (!line || line.length > 16384) return;
+        const out = { t: 'game', line, fromId: this.user.id,
+                      fromName: this.user.name, fromSeat: me.seat };
+        const set = roomMembers.get(this.roomId) || [];
+        if (m.to) { // host -> one player (their personal STATE)
+          for (const c of set) if (c.user && c.user.id === m.to) c.send(out);
+        } else if (g.hostId === this.user.id) {
+          for (const c of set) if (c !== this) c.send(out);
+        } else { // player -> host only
+          for (const c of set) if (c.user && c.user.id === g.hostId) c.send(out);
+        }
+        return;
+      }
+      case 'game_leave': {
+        // leave the match but stay in the room (host puts Ai in the seat)
+        if (!this.user || this.roomId == null) return;
+        const g = roomGames.get(this.roomId);
+        if (!g) return;
+        const me = g.players.find(p => p.id === this.user.id && !p.left);
+        if (!me) return;
+        me.left = true;
+        const set = roomMembers.get(this.roomId) || [];
+        if (g.hostId === this.user.id) {
+          roomGames.delete(this.roomId);
+          for (const c of set) if (c !== this)
+            c.send({ t: 'game_end', reason: 'host_left', name: this.user.name });
+          this.broadcastRooms();
+        } else {
+          for (const c of set) if (c !== this)
+            c.send({ t: 'game_left', id: this.user.id, name: this.user.name, seat: me.seat });
+        }
+        return;
+      }
+      case 'game_end': {
+        if (!this.user || this.roomId == null) return;
+        const g = roomGames.get(this.roomId);
+        if (!g || g.hostId !== this.user.id) return;
+        roomGames.delete(this.roomId);
+        for (const c of roomMembers.get(this.roomId) || [])
+          if (c !== this) c.send({ t: 'game_end', reason: 'ended', name: this.user.name });
+        return this.broadcastRooms();
       }
       case 'ping': return this.send({ t: 'pong' });
     }
