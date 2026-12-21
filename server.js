@@ -4,7 +4,7 @@
 // ordinary HTTPS worked. The old WebSocket upgrade is still accepted so
 // older game versions keep working; both share the same session logic.
 // Accounts (unique username + unique Gmail, numeric ID), Discord-style
-// rooms (public / private with code), realtime text chat, push-to-talk
+// rooms (public / private with code), realtime text chat, always-on
 // voice (mu-law frames relayed as binary WebSocket frames), and domino
 // matches played inside rooms: the room owner hosts the game state and
 // the server relays game lines between the seated players.
@@ -21,6 +21,9 @@ const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 
 let db = { nextId: 100001, nextRoom: 1, users: [], rooms: [] };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) {}
+// rooms live only while people are inside them: members are ephemeral,
+// so any room persisted from a previous run is empty now — drop it
+db.rooms = [];
 let saveTimer = null;
 function save() {
   clearTimeout(saveTimer);
@@ -187,7 +190,9 @@ class Client {
     this.sendRooms();
   }
   sendRooms() {
-    this.send({ t: 'rooms', rooms: db.rooms.map(r => roomView(r, this.user)) });
+    // only rooms with people inside are ever listed
+    const live = db.rooms.filter(r => (roomMembers.get(r.id) || new Set()).size > 0);
+    this.send({ t: 'rooms', rooms: live.map(r => roomView(r, this.user)) });
   }
   broadcastRooms() { for (const c of clients) if (c.user) c.sendRooms(); }
   leaveRoom(silent) {
@@ -212,10 +217,26 @@ class Client {
     if (set) {
       set.delete(this);
       const r = db.rooms.find(x => x.id === roomId);
-      for (const c of set) {
-        c.send({ t: 'members', members: memberList(roomId),
-                 room: r ? roomView(r, c.user) : null });
-        c.send({ t: 'sys', text: this.user.name + ' خرج' });
+      if (set.size === 0) {
+        // last one out: the room is deleted immediately
+        roomMembers.delete(roomId);
+        roomGames.delete(roomId);
+        db.rooms = db.rooms.filter(x => x.id !== roomId);
+        save();
+      } else {
+        // owner left but people remain: ownership passes to the
+        // longest-present member so the room can still start matches
+        if (r && this.user && r.ownerId === this.user.id) {
+          const next = [...set][0];
+          r.ownerId = next.user.id; r.ownerName = next.user.name; save();
+          for (const c of set)
+            c.send({ t: 'sys', text: next.user.name + ' بقى صاحب الروم 👑' });
+        }
+        for (const c of set) {
+          c.send({ t: 'members', members: memberList(roomId),
+                   room: r ? roomView(r, c.user) : null });
+          c.send({ t: 'sys', text: this.user.name + ' خرج' });
+        }
       }
     }
     this.roomId = null; this.slot = -1;
@@ -486,11 +507,12 @@ async function handleApi(req, res, url) {
 }
 // HTTP sessions that stop polling are gone (app closed / network lost):
 // leave their room / match seat exactly like a dropped socket would.
+const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 45000);
 setInterval(() => {
   const now = Date.now();
   for (const c of [...httpSessions.values()])
-    if (now - c.lastSeen > 45000) c.close();
-}, 10000);
+    if (now - c.lastSeen > SESSION_TTL_MS) c.close();
+}, Math.min(10000, Math.max(250, Math.floor(SESSION_TTL_MS / 3))));
 
 // ---------- Google sign-in ----------
 async function verifyGoogleIdToken(idToken) {
