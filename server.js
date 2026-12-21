@@ -20,15 +20,32 @@ const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 
 let db = { nextId: 100001, nextRoom: 1, users: [], rooms: [] };
-try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) {}
+let dataLoadError = '';
+try {
+  db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
+} catch (e) {
+  if (e.code !== 'ENOENT') dataLoadError = e.code + ': ' + e.message;
+}
 // rooms live only while people are inside them: members are ephemeral,
 // so any room persisted from a previous run is empty now — drop it
 db.rooms = [];
+console.log('[data] file=' + DATA_FILE + ' users=' + db.users.length +
+  (dataLoadError ? ' loadError=' + dataLoadError : ''));
 let saveTimer = null;
+let dataSaveError = '';
 function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch (e) {}
+    try {
+      fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+      const tmp = DATA_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(db));
+      fs.renameSync(tmp, DATA_FILE); // atomic: never a half-written file
+      dataSaveError = '';
+    } catch (e) {
+      dataSaveError = e.code + ': ' + e.message;
+      console.error('[data] SAVE FAILED ' + DATA_FILE + ' ' + dataSaveError);
+    }
   }, 200);
 }
 function hashPass(pass, salt) {
@@ -462,7 +479,9 @@ function httpSession(sid) {
   return c;
 }
 async function handleApi(req, res, url) {
-  if (url.pathname === '/api/ping') return jsonRes(res, 200, { ok: true });
+  if (url.pathname === '/api/ping') return jsonRes(res, 200, {
+    ok: true, dataFile: DATA_FILE, users: db.users.length,
+    loadError: dataLoadError, saveError: dataSaveError });
   if (url.pathname === '/api/poll' && req.method === 'GET') {
     const c = httpSessions.get(String(url.searchParams.get('sid') || ''));
     if (!c || !c.alive) return jsonRes(res, 410, { err: 'session' });
