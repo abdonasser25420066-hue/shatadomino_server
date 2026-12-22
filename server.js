@@ -6,8 +6,14 @@
 // Accounts (unique username + unique Gmail, numeric ID), Discord-style
 // rooms (public / private with code), realtime text chat, always-on
 // voice (mu-law frames relayed as binary WebSocket frames), and domino
-// matches played inside rooms: the room owner hosts the game state and
-// the server relays game lines between the seated players.
+// matches played inside rooms (domino classic/american, and Ludo since
+// 9.0 as game type 2): the room owner hosts the game state and the
+// server relays game lines between the seated players.
+// 9.0 adds per-account avatars ('preset:N' 0-9 or a small JPEG data URI,
+// <=60KB decoded), friends (add by name/ID, accept/reject, remove,
+// online presence) and room invites to online friends. Avatar, friends
+// and pending requests live on the account in data.json, so they survive
+// restarts; pre-9.0 accounts without those fields get defaults on load.
 // Data persists in data.json next to this file (override with DATA_FILE).
 const http = require('http');
 const crypto = require('crypto');
@@ -52,7 +58,33 @@ function hashPass(pass, salt) {
   return crypto.scryptSync(pass, salt, 64).toString('hex');
 }
 function newToken() { return crypto.randomBytes(32).toString('hex'); }
-function publicUser(u) { return { id: u.id, name: u.name, email: u.email }; }
+
+// ---------- avatars ----------
+// Either a built-in picture 'preset:N' (N = 0..9, drawn by the game) or
+// the player's own photo as a JPEG data URI, at most 60KB decoded.
+const AVATAR_MAX_BYTES = 60 * 1024;
+function avatarJpegBytes(a) {
+  // decoded size if a is a JPEG data URI, else -1
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/.exec(a);
+  if (!m || m[1].length % 4 !== 0) return -1;
+  const pad = m[1].endsWith('==') ? 2 : m[1].endsWith('=') ? 1 : 0;
+  return m[1].length / 4 * 3 - pad;
+}
+function validAvatar(a) {
+  if (typeof a !== 'string') return false;
+  if (/^preset:[0-9]$/.test(a)) return true;
+  const bytes = avatarJpegBytes(a);
+  if (bytes <= 0 || bytes > AVATAR_MAX_BYTES) return false;
+  // must really be a JPEG (FF D8 FF), not just labelled one
+  const head = Buffer.from(a.slice('data:image/jpeg;base64,'.length,
+                                   'data:image/jpeg;base64,'.length + 8), 'base64');
+  return head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+}
+function avatarOf(u) { return u && validAvatar(u.avatar) ? u.avatar : 'preset:0'; }
+function publicUser(u) {
+  return { id: u.id, name: u.name, email: u.email, avatar: avatarOf(u) };
+}
+function briefUser(u) { return { id: u.id, name: u.name, avatar: avatarOf(u) }; }
 function findByEmail(email) {
   email = String(email || '').trim().toLowerCase();
   return db.users.find(u => u.email === email);
@@ -60,6 +92,10 @@ function findByEmail(email) {
 function findByName(name) {
   name = String(name || '').trim().toLowerCase();
   return db.users.find(u => u.name.toLowerCase() === name);
+}
+function findById(id) {
+  id = Number(id);
+  return Number.isInteger(id) ? db.users.find(u => u.id === id) : undefined;
 }
 function findByToken(token) {
   if (!token) return null;
@@ -79,10 +115,35 @@ function createUser(name, email, passHash, salt, googleSub) {
   if (findByName(name)) return { err: 'اليوزر نيم ده متاخد' };
   if (findByEmail(email)) return { err: 'الجيميل ده متسجل قبل كده' };
   const u = { id: db.nextId++, name, email, passHash: passHash || '', salt: salt || '',
-              googleSub: googleSub || '', tokens: [], created: Date.now() };
+              googleSub: googleSub || '', tokens: [], created: Date.now(),
+              avatar: 'preset:0', friends: [], requestsIn: [] };
   db.users.push(u); save();
   return { user: u };
 }
+// Pre-9.0 accounts have no avatar/friends fields: give them defaults.
+// Friendship is stored on both accounts; pending requests only on the
+// receiver (requestsIn) — the sender's "sent" list is derived from that,
+// so the two sides can never disagree.
+function cleanIds(v, selfId) {
+  return [...new Set((Array.isArray(v) ? v : []).map(Number)
+    .filter(id => Number.isInteger(id) && id !== selfId))];
+}
+function normalizeUsers() {
+  const ids = new Set(db.users.map(u => u.id));
+  for (const u of db.users) {
+    if (!validAvatar(u.avatar)) u.avatar = 'preset:0';
+    u.friends = cleanIds(u.friends, u.id).filter(id => ids.has(id));
+    u.requestsIn = cleanIds(u.requestsIn, u.id).filter(id => ids.has(id));
+  }
+  for (const u of db.users) {
+    for (const id of u.friends) { // friendship is mutual: repair one-sided
+      const f = findById(id);
+      if (f && !f.friends.includes(u.id)) f.friends.push(u.id);
+    }
+    u.requestsIn = u.requestsIn.filter(id => !u.friends.includes(id));
+  }
+}
+normalizeUsers();
 
 // ---------- rooms (members are ephemeral) ----------
 const roomMembers = new Map(); // roomId -> Set<client>
@@ -92,7 +153,8 @@ function gameView(roomId) {
   if (!g) return { state: 'waiting' };
   return { state: 'playing', type: g.type, seats: g.seats, hostId: g.hostId,
            fillAi: g.fillAi,
-           players: g.players.map(p => ({ id: p.id, name: p.name, slot: p.slot, seat: p.seat, left: !!p.left })) };
+           players: g.players.map(p => ({ id: p.id, name: p.name, slot: p.slot, seat: p.seat, left: !!p.left,
+                                          avatar: avatarOf(findById(p.id)) })) };
 }
 function roomView(r, forUser) {
   const members = roomMembers.get(r.id);
@@ -105,7 +167,7 @@ function roomView(r, forUser) {
 function memberList(roomId) {
   const out = [];
   for (const c of roomMembers.get(roomId) || [])
-    out.push({ id: c.user.id, name: c.user.name, slot: c.slot });
+    out.push({ id: c.user.id, name: c.user.name, slot: c.slot, avatar: avatarOf(c.user) });
   return out;
 }
 
@@ -163,8 +225,11 @@ class Client {
   }
   close() {
     if (!this.alive) return; this.alive = false;
+    const wasUser = this.user;
     this.leaveRoom(true);
     clients.delete(this);
+    // friends see the online dot go off (unless another session remains)
+    if (wasUser) notifyFriends(wasUser);
     if (this.httpId) httpSessions.delete(this.httpId);
     const waiters = this.pollWaiters; this.pollWaiters = [];
     for (const w of waiters) w();
@@ -205,6 +270,8 @@ class Client {
     this.user = u;
     this.send({ t: 'auth_ok', token: issueSession(u), user: publicUser(u) });
     this.sendRooms();
+    this.send(friendsPayload(u)); // pending requests visible right away
+    notifyFriends(u); // friends see the online dot come on
   }
   sendRooms() {
     // only rooms with people inside are ever listed
@@ -305,9 +372,11 @@ class Client {
         return this.authOk(u);
       }
       case 'logout': {
+        const wasUser = this.user;
         if (this.user && m.token)
           this.user.tokens = (this.user.tokens || []).filter(t => t !== m.token);
         save(); this.leaveRoom(true); this.user = null;
+        if (wasUser) notifyFriends(wasUser);
         return this.send({ t: 'logged_out' });
       }
       case 'auth': {
@@ -315,7 +384,10 @@ class Client {
         if (!u) return this.err('سجّل دخول تاني');
         this.user = u;
         this.send({ t: 'auth_ok', token: m.token, user: publicUser(u) });
-        return this.sendRooms();
+        this.sendRooms();
+        this.send(friendsPayload(u));
+        notifyFriends(u);
+        return;
       }
       case 'google': { // idToken from Google sign-in
         const u = await userFromGoogleIdToken(m.idToken);
@@ -335,8 +407,102 @@ class Client {
         const q = String(m.q || '').trim().toLowerCase();
         const hits = db.users.filter(u =>
           String(u.id) === q || u.name.toLowerCase().includes(q))
-          .slice(0, 20).map(u => ({ id: u.id, name: u.name }));
+          .slice(0, 20).map(u => ({ id: u.id, name: u.name,
+                                     avatar: avatarOf(u), online: isOnline(u.id) }));
         return this.send({ t: 'search', hits });
+      }
+      case 'set_avatar': {
+        if (!this.user) return this.err('سجّل دخول الأول');
+        const avatar = typeof m.avatar === 'string' ? m.avatar : '';
+        if (!validAvatar(avatar))
+          return this.err(avatarJpegBytes(avatar) > AVATAR_MAX_BYTES
+            ? 'الصورة كبيرة، لازم تكون أصغر من 60KB'
+            : 'الصورة لازم تكون JPEG صغيرة أو صورة جاهزة');
+        this.user.avatar = avatar; save();
+        sendToUser(this.user.id, { t: 'avatar_ok', avatar });
+        notifyFriends(this.user); // friends list shows the new picture
+        if (this.roomId != null) { // and so does the room, immediately
+          const r = db.rooms.find(x => x.id === this.roomId);
+          for (const c of roomMembers.get(this.roomId) || [])
+            c.send({ t: 'members', members: memberList(this.roomId),
+                     room: r ? roomView(r, c.user) : null });
+        }
+        return;
+      }
+      case 'friends_list': {
+        if (!this.user) return this.err('سجّل دخول الأول');
+        return this.send(friendsPayload(this.user));
+      }
+      case 'friend_add': {
+        const fail = msg => this.send({ t: 'friend_result', ok: false, msg });
+        if (!this.user) return fail('سجّل دخول الأول');
+        const q = String(m.query ?? m.id ?? m.name ?? '').trim();
+        if (!q) return fail('اكتب اسم أو ID اللاعب');
+        const target = /^\d+$/.test(q) ? findById(q) : findByName(q);
+        if (!target) return fail('مفيش لاعب بالاسم أو الـID ده');
+        if (target.id === this.user.id) return fail('مينفعش تضيف نفسك');
+        if (this.user.friends.includes(target.id)) return fail('إنتوا أصحاب أصلًا');
+        if (target.requestsIn.includes(this.user.id)) return fail('بعتّله طلب قبل كده');
+        if (this.user.requestsIn.includes(target.id)) {
+          // they already asked you: adding them back accepts both ways
+          this.user.requestsIn = this.user.requestsIn.filter(id => id !== target.id);
+          this.user.friends.push(target.id);
+          target.friends.push(this.user.id);
+          save();
+          this.send({ t: 'friend_result', ok: true, msg: 'بقيتوا أصحاب ✅' });
+          sendToUser(target.id, { t: 'friend_accepted', from: briefUser(this.user) });
+        } else {
+          target.requestsIn.push(this.user.id); save();
+          this.send({ t: 'friend_result', ok: true, msg: 'اتبعت الطلب ✅' });
+          sendToUser(target.id, { t: 'friend_request', from: briefUser(this.user) });
+        }
+        pushFriends(this.user); pushFriends(target);
+        return;
+      }
+      case 'friend_respond': {
+        if (!this.user) return this.err('سجّل دخول الأول');
+        const other = findById(m.id);
+        if (!other || !this.user.requestsIn.includes(other.id))
+          return this.err('الطلب ده مش موجود');
+        this.user.requestsIn = this.user.requestsIn.filter(id => id !== other.id);
+        if (m.accept) {
+          if (!this.user.friends.includes(other.id)) this.user.friends.push(other.id);
+          if (!other.friends.includes(this.user.id)) other.friends.push(this.user.id);
+        }
+        save();
+        if (m.accept)
+          sendToUser(other.id, { t: 'friend_accepted', from: briefUser(this.user) });
+        pushFriends(this.user); pushFriends(other);
+        return;
+      }
+      case 'friend_remove': {
+        if (!this.user) return this.err('سجّل دخول الأول');
+        const other = findById(m.id);
+        if (!other || !this.user.friends.includes(other.id))
+          return this.err('ده مش صاحبك');
+        this.user.friends = this.user.friends.filter(id => id !== other.id);
+        other.friends = other.friends.filter(id => id !== this.user.id);
+        this.user.requestsIn = this.user.requestsIn.filter(id => id !== other.id);
+        other.requestsIn = other.requestsIn.filter(id => id !== this.user.id);
+        save();
+        pushFriends(this.user); pushFriends(other);
+        return;
+      }
+      case 'invite_room': {
+        const fail = msg => this.send({ t: 'invite_result', ok: false, msg });
+        if (!this.user) return fail('سجّل دخول الأول');
+        const roomId = m.roomId != null ? Number(m.roomId) : this.roomId;
+        const r = db.rooms.find(x => x.id === roomId);
+        if (!r || this.roomId !== roomId) return fail('إنت مش في الروم ده');
+        const friend = findById(m.friendId ?? m.id);
+        if (!friend || !this.user.friends.includes(friend.id))
+          return fail('ده مش صاحبك');
+        for (const c of roomMembers.get(roomId) || [])
+          if (c.user && c.user.id === friend.id) return fail('صاحبك في الروم أصلًا');
+        if (!isOnline(friend.id)) return fail('صاحبك مش أونلاين دلوقتي');
+        sendToUser(friend.id, { t: 'room_invite', from: briefUser(this.user),
+          roomId: r.id, roomName: r.name, code: r.priv ? r.code : '' });
+        return this.send({ t: 'invite_result', ok: true, msg: 'اتبعتت الدعوة ✅' });
       }
       case 'create': {
         if (!this.user) return this.err('سجّل دخول الأول');
@@ -374,7 +540,9 @@ class Client {
         if (!r || r.ownerId !== this.user.id) return this.err('صاحب الروم بس يبدأ');
         if (roomGames.has(r.id)) return this.err('في ماتش شغال');
         const seats = m.seats === 4 ? 4 : 2;
-        const type = m.type === 1 ? 1 : 0;
+        // game type: 0 classic domino, 1 american, 2 ludo (9.0);
+        // the relay itself is game-agnostic (host owns the state)
+        const type = m.type === 1 ? 1 : m.type === 2 ? 2 : 0;
         const fillAi = m.fillAi !== false;
         const members = [...(roomMembers.get(r.id) || [])];
         if (members.length > seats) return this.err('العدد أكبر من الكراسي');
@@ -446,6 +614,39 @@ class Client {
   }
 }
 
+
+// ---------- friends / presence ----------
+// Online = has a live session right now: an open WebSocket, or an HTTP
+// session that is still polling (seen within the session TTL).
+function isOnline(userId) {
+  const now = Date.now();
+  for (const c of clients)
+    if (c.alive && c.user && c.user.id === userId &&
+        (c.sock || now - c.lastSeen <= SESSION_TTL_MS)) return true;
+  return false;
+}
+function sendToUser(userId, obj) {
+  let n = 0;
+  for (const c of clients)
+    if (c.alive && c.user && c.user.id === userId) { c.send(obj); n++; }
+  return n;
+}
+function friendEntry(u) {
+  return { id: u.id, name: u.name, online: isOnline(u.id), avatar: avatarOf(u) };
+}
+function friendsPayload(u) {
+  const friends = u.friends.map(findById).filter(Boolean).map(friendEntry)
+    .sort((x, y) => (y.online - x.online) || x.name.localeCompare(y.name));
+  const requests = u.requestsIn.map(findById).filter(Boolean).map(friendEntry);
+  const sent = db.users.filter(x => x.requestsIn.includes(u.id)).map(friendEntry);
+  return { t: 'friends', friends, requests, sent };
+}
+// Every change pushes a fresh {t:'friends'} to all sessions of both
+// sides, so the game just replaces its lists whenever one arrives.
+function pushFriends(u) { if (u) sendToUser(u.id, friendsPayload(u)); }
+function notifyFriends(u) {
+  for (const id of u.friends || []) pushFriends(findById(id));
+}
 
 // ---------- HTTP API (the transport the game uses since 7.5) ----------
 // POST /api/call  {sid?, msg}      -> {sid, seq}   (events via poll)
